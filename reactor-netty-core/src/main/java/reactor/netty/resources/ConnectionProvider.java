@@ -605,5 +605,14 @@ public interface ConnectionProvider extends Disposable {
 
 		void registerMetrics(String poolName, String id, SocketAddress remoteAddress, ConnectionPoolMetrics metrics);
 
+		/**
+		 * Invoked when a connection pool is disposed.
+		 *
+		 * @param poolName the pool name
+		 * @param id the pool id
+		 * @param remoteAddress the remote address
+		 */
+		default void deRegisterMetrics(String poolName, String id, SocketAddress remoteAddress) {
+		}
 	}
 }

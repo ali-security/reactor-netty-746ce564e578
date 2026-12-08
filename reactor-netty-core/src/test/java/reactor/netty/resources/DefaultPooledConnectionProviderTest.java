@@ -30,11 +30,16 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Metrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -43,8 +48,11 @@ import io.netty.resolver.AddressResolver;
 import io.netty.resolver.AddressResolverGroup;
 import io.netty.resolver.DefaultAddressResolverGroup;
 import io.netty.util.NetUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -71,14 +79,33 @@ import reactor.test.scheduler.VirtualTimeScheduler;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import static reactor.netty.Metrics.ACTIVE_CONNECTIONS;
+import static reactor.netty.Metrics.CONNECTION_PROVIDER_PREFIX;
+import static reactor.netty.Metrics.IDLE_CONNECTIONS;
+import static reactor.netty.Metrics.MAX_CONNECTIONS;
+import static reactor.netty.Metrics.MAX_PENDING_CONNECTIONS;
+import static reactor.netty.Metrics.NAME;
+import static reactor.netty.Metrics.PENDING_CONNECTIONS;
+import static reactor.netty.Metrics.TOTAL_CONNECTIONS;
 
 class DefaultPooledConnectionProviderTest {
 
 	private InstrumentedPool<PooledConnection> channelPool;
 
+	private MeterRegistry registry;
+
 	@BeforeEach
 	void before() {
 		channelPool = new PoolImpl();
+		registry = new SimpleMeterRegistry();
+		Metrics.addRegistry(registry);
+	}
+
+	@AfterEach
+	void after() {
+		Metrics.removeRegistry(registry);
+		registry.clear();
+		registry.close();
 	}
 
 	@Test
@@ -420,14 +447,26 @@ class DefaultPooledConnectionProviderTest {
 		}
 	}
 
-	@Test
-	void testDisposeInactivePoolsInBackground() throws Exception {
+	@ParameterizedTest
+	@ValueSource(booleans = {true, false})
+	void testDisposeInactivePoolsInBackground(boolean isBuiltInMetrics) throws Exception {
 		EventLoopGroup group = new NioEventLoopGroup(1);
 		InetSocketAddress address = AddressUtils.createUnresolved("example.com", 80);
 		ConnectionProvider.Builder builder =
 				ConnectionProvider.builder("testDisposeInactivePoolsInBackground")
 				                  .maxConnections(1)
 				                  .disposeInactivePoolsInBackground(Duration.ofMillis(100), Duration.ofSeconds(1));
+
+		MeterRegistrarImpl meterRegistrar;
+		if (isBuiltInMetrics) {
+			meterRegistrar = null;
+			builder.metrics(true);
+		}
+		else {
+			meterRegistrar = new MeterRegistrarImpl();
+			builder.metrics(true, () -> meterRegistrar);
+		}
+
 		VirtualTimeScheduler vts = VirtualTimeScheduler.create();
 		DefaultPooledConnectionProvider pool = new DefaultPooledConnectionProvider(builder, SchedulerClock.of(vts));
 		Supplier<? extends SocketAddress> remoteAddress = () -> address;
@@ -450,6 +489,14 @@ class DefaultPooledConnectionProviderTest {
 			}
 
 			assertThat(pool.channelPools.size()).isEqualTo(1);
+			if (meterRegistrar != null) {
+				assertThat(meterRegistrar.registered.get()).isTrue();
+				assertThat(meterRegistrar.deRegistered.get()).isFalse();
+			}
+			else {
+				assertThat(getGaugeValue(CONNECTION_PROVIDER_PREFIX + ACTIVE_CONNECTIONS, NAME, "testDisposeInactivePoolsInBackground"))
+						.isNotEqualTo(-1);
+			}
 
 			vts.advanceTimeBy(Duration.ofSeconds(5));
 
@@ -457,6 +504,24 @@ class DefaultPooledConnectionProviderTest {
 			       .with()
 			       .pollInterval(10, TimeUnit.MILLISECONDS)
 			       .untilAsserted(() -> assertThat(pool.channelPools.size()).isEqualTo(0));
+
+			// the metrics of the disposed inactive pool must be removed, otherwise the meters accumulate
+			await().atMost(500, TimeUnit.MILLISECONDS)
+			       .with()
+			       .pollInterval(10, TimeUnit.MILLISECONDS)
+			       .untilAsserted(() -> {
+			           if (meterRegistrar != null) {
+			               assertThat(meterRegistrar.deRegistered.get()).isTrue();
+			           }
+			           else {
+			               for (String meterName : new String[]{TOTAL_CONNECTIONS, ACTIVE_CONNECTIONS, IDLE_CONNECTIONS,
+			                       PENDING_CONNECTIONS, MAX_CONNECTIONS, MAX_PENDING_CONNECTIONS}) {
+			                   assertThat(getGaugeValue(CONNECTION_PROVIDER_PREFIX + meterName, NAME, "testDisposeInactivePoolsInBackground"))
+			                           .as(meterName)
+			                           .isEqualTo(-1);
+			               }
+			           }
+			       });
 
 			pool.disposeLater()
 			    .block(Duration.ofSeconds(5));
@@ -524,6 +589,33 @@ class DefaultPooledConnectionProviderTest {
 			disposableServer.disposeNow();
 			provider.disposeLater()
 			        .block(Duration.ofSeconds(5));
+		}
+	}
+
+	private double getGaugeValue(String gaugeName, String... tags) {
+		Gauge gauge = registry.find(gaugeName).tags(tags).gauge();
+		double result = -1;
+		if (gauge != null) {
+			result = gauge.value();
+		}
+		return result;
+	}
+
+	static final class MeterRegistrarImpl implements ConnectionProvider.MeterRegistrar {
+		AtomicBoolean registered = new AtomicBoolean();
+		AtomicBoolean deRegistered = new AtomicBoolean();
+
+		MeterRegistrarImpl() {
+		}
+
+		@Override
+		public void registerMetrics(String poolName, String id, SocketAddress remoteAddress, ConnectionPoolMetrics metrics) {
+			registered.compareAndSet(false, true);
+		}
+
+		@Override
+		public void deRegisterMetrics(String poolName, String id, SocketAddress remoteAddress) {
+			deRegistered.compareAndSet(false, true);
 		}
 	}
 
