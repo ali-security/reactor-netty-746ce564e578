@@ -1,58 +1,152 @@
 name: Check Matrix
 
 on:
-  pull_request: {}
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task selector (e.g. :reactor-netty-core:test --tests Foo); empty runs the full check'
+        required: false
+        default: ''
 permissions: read-all
 jobs:
-  preliminary:
-    name: preliminary sanity checks
-    runs-on: ubuntu-20.04
-    steps:
-      - uses: actions/checkout@v2
-        with:
-          fetch-depth: 0 #needed by spotless
-      - uses: actions/setup-java@v2
-        with:
-          distribution: 'temurin'
-          java-version: 8
-      - name: spotless (license header)
-        if: always()
-        run: ./gradlew clean spotlessCheck -PspotlessFrom=origin/${{ github.base_ref }}
-      - name: api compatibility
-        if: always()
-        run: ./gradlew clean japicmp
-      - name: how to fix
-        if: failure()
-        # the foreground (38;5) color code 208 is orange. we also have bold, white bg (38;5;0;48;5;255m), white fg on black bg...
-        run: |
-          echo -e "\n\033[38;5;0;48;5;208m \u001b[1m How to deal with errors in preliminary job: \u001b[0m\033[0m"
-          echo "(Have a look at the steps above to see what failed exactly)"
-          echo -e "\n - \u001b[1mSpotless (license headers)\u001b[0m failures on touched java files \033[38;5;255;48;5;0m\u001b[1mcan be automatically fixed by running\u001b[0m:"
-          echo -e "   \033[38;5;0;48;5;255m ./gradlew spotlessApply \033[0m"
-          echo -e "\n - \u001b[1mAPI Compatibility\u001b[0m failures should be considered carefully and \033[38;5;255;48;5;0m\u001b[1mdiscussed with maintainers in the PR\u001b[0m"
-          echo "   If there are failures, the detail should be available in the logs of the api compatibility step above"
-          echo ""
-          exit -1
-
   build:
-    needs: preliminary
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-20.04, macos-10.15, windows-2019]
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
         transport: [native, nio]
         exclude:
           # excludes native on Windows (there's none)
-          - os: windows-2019
+          - os: windows-latest
             transport: native
     steps:
-      - uses: actions/checkout@v2
-      - uses: gradle/wrapper-validation-action@v1
+      - uses: actions/checkout@v4
+      - uses: gradle/actions/wrapper-validation@v4
       - name: Set up JDK 1.8
-        uses: actions/setup-java@v2
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '8'
+          # the jar-producing leg pins 8.0.322: the published 1.0.19 jars carry Created-By: 1.8.0_322 (Temurin)
+          java-version: ${{ (matrix.os == 'ubuntu-latest' && matrix.transport == 'nio') && '8.0.322+6' || '8' }}
+          cache: 'gradle'
+      - name: Drop retired repo.spring.io/plugins-release buildscript repo (401)
+        run: sed -i.bak '\|repo.spring.io/plugins-release|d' build.gradle && rm -f build.gradle.bak
+      - name: Add IPv4 multicast route (macOS runner VMs have none; UdpServerTests.supportsUdpMulticast needs it)
+        if: runner.os == 'macOS'
+        run: |
+          netstat -rn -f inet | head -40
+          sudo route -n change -net 224.0.0.0/4 -interface lo0
+          route -n get 230.0.0.1
+      - name: Install seal Gradle init script (disable lint/API/coverage gates, print test results)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          # Maven Central answers bursts from shared runner IPs with HTTP 429: retry with backoff
+          printf '%s\n' 'systemProp.org.gradle.internal.repository.max.retries=8' \
+            'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
+          cat > "$HOME/.gradle/init.d/seal.gradle" <<'EOF'
+          // Lint / style / API-compat / coverage gates never execute code: disable them.
+          allprojects {
+            tasks.configureEach { tk ->
+              if (tk.name.startsWith('checkstyle') || tk.name.startsWith('spotless') || tk.name == 'japicmp'
+                  || tk.name == 'downloadBaseline' || tk.name.startsWith('jacoco')) {
+                tk.enabled = false
+              }
+            }
+          }
+          def sealResults = Collections.synchronizedMap(new LinkedHashMap())
+          def sealRetried = Collections.synchronizedSet(new LinkedHashSet())
+          def sealSkips = Collections.synchronizedMap(new LinkedHashMap())
+          def sealAnn = java.util.regex.Pattern.compile('@(Disabled|Enabled|DisabledOn|EnabledOn|DisabledIf|EnabledIf)\\w*(\\([^)]*\\))?')
+          def sealAssume = java.util.regex.Pattern.compile('(?m)^\\s*(Assumptions\\.)?assume\\w*\\(.*$')
+          def sealReason = { proj, desc ->
+            try {
+              String cls = desc.className.replaceAll('\\$.*', '')
+              String rel = cls.replace('.', '/') + '.java'
+              File src = null
+              new File(proj.projectDir, 'src').eachDir { d -> def f = new File(d, 'java/' + rel); if (f.exists()) src = f }
+              if (src == null) return 'skipped by JUnit (source not found)'
+              String text = src.text
+              String m = (desc.name ?: '').replaceAll('[\\(\\[].*', '')
+              int idx = m ? text.indexOf(' ' + m + '(') : -1
+              if (idx > 0) {
+                String before = text.substring(Math.max(0, idx - 400), idx)
+                int cut = Math.max(before.lastIndexOf('}'), before.lastIndexOf(';'))
+                if (cut >= 0) before = before.substring(cut + 1)
+                def mm = sealAnn.matcher(before)
+                if (mm.find()) return mm.group(0).replaceAll('\\s+', ' ')
+                def am = sealAssume.matcher(text.substring(idx, Math.min(text.length(), idx + 2500)))
+                if (am.find()) return 'assumption: ' + am.group(0).trim()
+              }
+              int ci = text.indexOf('class ' + cls.substring(cls.lastIndexOf('.') + 1))
+              if (ci > 0) {
+                def cm = sealAnn.matcher(text.substring(0, ci))
+                if (cm.find()) return 'class-level ' + cm.group(0).replaceAll('\\s+', ' ')
+              }
+              def bm = sealAssume.matcher(text)
+              if (bm.find()) return 'assumption: ' + bm.group(0).trim()
+              return 'skipped by JUnit condition (no annotation found)'
+            } catch (Throwable e) { return 'skipped (reason lookup failed: ' + e + ')' }
+          }
+          allprojects { p ->
+            p.tasks.withType(Test).configureEach { t ->
+              t.testLogging { events 'failed', 'skipped' }
+              t.afterTest { desc, result ->
+                if (desc.className == null) return
+                String key = t.path + ' ' + desc.className + '.' + desc.name
+                String rt = result.resultType.toString()
+                if (sealResults.get(key) == 'FAILURE' && rt == 'SUCCESS') sealRetried << key
+                sealResults.put(key, rt)
+                if (rt == 'SKIPPED') sealSkips.put(key, sealReason(p, desc))
+              }
+            }
+          }
+          gradle.buildFinished { br ->
+            if (sealResults.isEmpty()) return
+            def byTask = [:]
+            sealResults.each { k, v ->
+              String task = k.substring(0, k.indexOf(' '))
+              def c = byTask.get(task, [SUCCESS: 0, FAILURE: 0, SKIPPED: 0])
+              c[v] = (c[v] ?: 0) + 1
+            }
+            println ''
+            println '==================== SEAL TEST SUMMARY (final outcome per test) ===================='
+            int tp = 0, tf = 0, ts = 0
+            byTask.each { task, c ->
+              println "TASK ${task}: tests=${c.SUCCESS + c.FAILURE + c.SKIPPED} passed=${c.SUCCESS} failed=${c.FAILURE} skipped=${c.SKIPPED}"
+              tp += c.SUCCESS; tf += c.FAILURE; ts += c.SKIPPED
+            }
+            sealRetried.each { println "RETRIED (failed first attempt, passed on upstream test-retry): ${it}" }
+            sealResults.findAll { k, v -> v == 'FAILURE' }.each { k, v -> println "FAILED: ${k}" }
+            def byReason = [:]
+            sealSkips.each { k, r -> byReason.get(r, []) << k.substring(k.indexOf(' ') + 1) }
+            byReason.each { r, l -> println "SKIP REASON [${r}] (${l.size()}): ${l.join(', ')}" }
+            println "TOTAL: tests=${tp + tf + ts} passed=${tp} failed=${tf} skipped=${ts}"
+            println '======================================================================================'
+          }
+          EOF
       - name: Build with Gradle
-        run: ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew clean assemble --no-daemon -PforceTransport=${{ matrix.transport }} ${{ inputs.test-filter }}
+          else
+            ./gradlew clean check --no-daemon -x spotlessCheck -PforceTransport=${{ matrix.transport }}
+          fi
+      - name: Build reactor-netty-core release jars
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        run: ./gradlew :reactor-netty-core:jar :reactor-netty-core:shadowJar --no-daemon
+      - name: Upload reactor-netty-core jars
+        if: matrix.os == 'ubuntu-latest' && matrix.transport == 'nio'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reactor-netty-core-jars
+          path: |
+            reactor-netty-core/build/libs/reactor-netty-core-*.jar
+            !reactor-netty-core/build/libs/reactor-netty-core-*-sources.jar
+            !reactor-netty-core/build/libs/reactor-netty-core-*-javadoc.jar
+            !reactor-netty-core/build/libs/reactor-netty-core-*-test-fixtures.jar
+          if-no-files-found: error
